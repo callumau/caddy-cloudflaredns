@@ -85,49 +85,48 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build for testing
-        if: steps.caddy.outputs.version
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
-        with:
-          context: .
-          load: true
-          platforms: linux/amd64  # load only supports one platform
-          tags: caddy-test:${{ steps.caddy.outputs.version }}
-          build-args: |
-            CADDY_VERSION=${{ steps.caddy.outputs.version }}
-            PLUGIN_VERSION=${{ steps.caddy.outputs.plugin }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      - name: Test image
+      # Cross-compiled per arch (see the Dockerfile); each image is also run
+      # under QEMU so arm64 is verified, not merely produced.
+      - name: Build and smoke-test each platform
         if: steps.caddy.outputs.version
         env:
           V: ${{ steps.caddy.outputs.version }}
+          P: ${{ steps.caddy.outputs.plugin }}
         run: |
           printf ':8080 {\n  respond "Hello World!"\n}\n' > Caddyfile.test
 
-          docker run -d -p 8080:8080 \
-            -v "$PWD/Caddyfile.test:/etc/caddy/Caddyfile" \
-            --name caddy-test "caddy-test:$V"
+          for ARCH in amd64 arm64; do
+            echo "::group::linux/$ARCH"
+            docker buildx build --platform "linux/$ARCH" --load \
+              --build-arg CADDY_VERSION="$V" \
+              --build-arg PLUGIN_VERSION="$P" \
+              --cache-from type=gha --cache-to type=gha,mode=max \
+              -t "caddy-test:$ARCH" .
 
-          # Wait for startup
-          sleep 5
+            docker run -d --platform "linux/$ARCH" -p 8080:8080 \
+              -v "$PWD/Caddyfile.test:/etc/caddy/Caddyfile" \
+              --name caddy-test "caddy-test:$ARCH"
 
-          response=$(curl -s http://localhost:8080)
-          if [ "$response" != "Hello World!" ]; then
-            echo "Test failed! Expected 'Hello World!', got '$response'"
-            docker logs caddy-test
-            exit 1
-          fi
+            for _ in $(seq 1 15); do
+              response=$(curl -sf http://localhost:8080) && break
+              sleep 2
+            done
+            if [ "$response" != "Hello World!" ]; then
+              echo "Test failed on $ARCH, got '$response'"
+              docker logs caddy-test
+              exit 1
+            fi
 
-          # The build arg must actually have been applied, and the plugin must
-          # be compiled in (the point of this image).
-          docker exec caddy-test /usr/bin/caddy version | grep -q "v$V"
-          docker exec caddy-test /usr/bin/caddy list-modules |
-            grep -qx dns.providers.cloudflare
+            # The build args must have been applied, plugin included
+            docker exec caddy-test /usr/bin/caddy version | grep -q "v$V"
+            docker exec caddy-test /usr/bin/caddy list-modules |
+              grep -qx dns.providers.cloudflare
 
-          echo "Test passed!"
-          docker rm -f caddy-test
+            echo "linux/$ARCH passed"
+            docker rm -f caddy-test
+            echo "::endgroup::"
+          done
+
           rm Caddyfile.test
 
       - name: Build and push

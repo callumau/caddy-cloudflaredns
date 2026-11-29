@@ -1,7 +1,10 @@
-FROM golang:1.27-alpine AS builder
+# Build on the runner's own arch and cross-compile for the target: no QEMU.
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS builder
 
 ARG CADDY_VERSION
 ARG PLUGIN_VERSION
+ARG TARGETOS
+ARG TARGETARCH
 
 # Install build dependencies
 # git: required for xcaddy to fetch dependencies
@@ -17,7 +20,7 @@ RUN go install github.com/caddyserver/xcaddy/cmd/xcaddy@v0.4.7
 # -ldflags "-s -w" strips debug information to reduce size
 ENV CGO_ENABLED=0
 ENV GOFLAGS="-ldflags=-s"
-RUN xcaddy build v${CADDY_VERSION} \
+RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} xcaddy build v${CADDY_VERSION} \
     --output /go/bin/caddy \
     --with "github.com/caddy-dns/cloudflare${PLUGIN_VERSION:+@v${PLUGIN_VERSION}}"
 
