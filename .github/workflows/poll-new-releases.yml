@@ -2,33 +2,46 @@ name: Update Caddy
 
 on:
   schedule:
-    - cron: '0 3 * * *' # Check daily at 3am
-  workflow_dispatch:      # Allow manual runs
+    - cron: '0 3 * * *'  # Check daily at 3am
+  workflow_dispatch:  # Allow manual runs
+
+# Two concurrent runs would race on the same tags and on .last_release_tag
+concurrency:
+  group: update-caddy
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  packages: write
 
 jobs:
   check-and-build:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      packages: write
+    env:
+      GIT_AUTHOR_NAME: github-actions[bot]
+      GIT_AUTHOR_EMAIL: github-actions[bot]@users.noreply.github.com
+      GIT_COMMITTER_NAME: github-actions[bot]
+      GIT_COMMITTER_EMAIL: github-actions[bot]@users.noreply.github.com
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Check for new Caddy release
         id: caddy
         run: |
-          # Fetch latest release tag
-          RAW_TAG=$(curl -s https://api.github.com/repos/caddyserver/caddy/releases/latest | jq -r .tag_name)
-          
+          # Authenticate: the anonymous per-IP limit (60/h) is shared by runners
+          API=https://api.github.com/repos/caddyserver/caddy/releases/latest
+          RAW_TAG=$(curl -sf -H "Authorization: Bearer ${{ github.token }}" \
+            "$API" | jq -r .tag_name)
+
           if [ "$RAW_TAG" = "null" ] || [ -z "$RAW_TAG" ]; then
-            echo "Error: Failed to fetch latest Caddy version. Rate limit or API error."
+            echo "::error::Failed to fetch latest Caddy version."
             exit 1
           fi
-          
+
           LATEST=$(echo "$RAW_TAG" | sed 's/^v//')
           CURRENT=$(cat .last_release_tag 2>/dev/null || echo "0.0.0")
-          
+
           if [ "$LATEST" != "$CURRENT" ]; then
             echo "version=$LATEST" >> $GITHUB_OUTPUT
             echo "Updating from $CURRENT to $LATEST"
@@ -38,11 +51,11 @@ jobs:
 
       - name: Set up Docker Buildx
         if: steps.caddy.outputs.version
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Login to GHCR
         if: steps.caddy.outputs.version
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -50,7 +63,7 @@ jobs:
 
       - name: Build for testing
         if: steps.caddy.outputs.version
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v7
         with:
           context: .
           load: true
@@ -61,33 +74,32 @@ jobs:
 
       - name: Test image
         if: steps.caddy.outputs.version
+        env:
+          V: ${{ steps.caddy.outputs.version }}
         run: |
-          # Create test config
-          echo ':8080 {
-              respond "Hello World!"
-          }' > Caddyfile.test
+          printf ':8080 {\n  respond "Hello World!"\n}\n' > Caddyfile.test
 
-          # Run container
-          docker run -d -p 8080:8080 -v $(pwd)/Caddyfile.test:/etc/caddy/Caddyfile --name caddy-test caddy-test:${{ steps.caddy.outputs.version }}
-          
+          docker run -d -p 8080:8080 \
+            -v "$PWD/Caddyfile.test:/etc/caddy/Caddyfile" \
+            --name caddy-test "caddy-test:$V"
+
           # Wait for startup
           sleep 5
-          
-          # Test endpoint
+
           response=$(curl -s http://localhost:8080)
           if [ "$response" != "Hello World!" ]; then
             echo "Test failed! Expected 'Hello World!', got '$response'"
             docker logs caddy-test
             exit 1
           fi
-          
+
           echo "Test passed!"
           docker rm -f caddy-test
           rm Caddyfile.test
 
       - name: Build and push
         if: steps.caddy.outputs.version
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v7
         with:
           context: .
           push: true
@@ -100,10 +112,25 @@ jobs:
 
       - name: Update version record
         if: steps.caddy.outputs.version
+        env:
+          V: ${{ steps.caddy.outputs.version }}
         run: |
-          echo "${{ steps.caddy.outputs.version }}" > .last_release_tag
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          echo "$V" > .last_release_tag
           git add .last_release_tag
-          git commit -m "chore: bump caddy to ${{ steps.caddy.outputs.version }} [skip ci]"
+          git commit -m "chore: bump caddy to $V [skip ci]"
+          git push
+
+      # GitHub disables scheduled workflows after 60 days with no repository
+      # activity, and a scheduled run does not count as activity itself.
+      # Caddy releases are further apart than that, so commit a heartbeat.
+      - name: Keepalive
+        if: always()
+        run: |
+          AGE=$(( ($(date +%s) - $(git log -1 --format=%ct)) / 86400 ))
+          if [ "$AGE" -lt 30 ]; then
+            echo "Last commit was ${AGE}d ago, schedule is still enabled."
+            exit 0
+          fi
+
+          git commit --allow-empty -m "chore: keepalive [skip ci]"
           git push
