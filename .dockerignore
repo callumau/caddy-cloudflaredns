@@ -1,0 +1,8 @@
+# Nothing in the build context is used: the Dockerfile fetches sources remotely.
+# Excluding .git also keeps the checkout's persisted GITHUB_TOKEN out of the
+# build context and its cache entries.
+.git
+.github
+README.md
+.last_release_tag
+Caddyfile*

@@ -1,6 +1,4 @@
-ARG CADDY_VERSION
-
-FROM golang:alpine AS builder
+FROM golang:1.26-alpine AS builder
 
 ARG CADDY_VERSION
 
@@ -10,8 +8,8 @@ ARG CADDY_VERSION
 # mailcap: required for /etc/mime.types
 RUN apk add --no-cache git ca-certificates mailcap
 
-# Install xcaddy
-RUN go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest
+# Install xcaddy (pinned: build tooling, bump deliberately)
+RUN go install github.com/caddyserver/xcaddy/cmd/xcaddy@v0.4.7
 
 # Build Caddy with the Cloudflare plugin
 # CGO_ENABLED=0 ensures a statically linked binary for scratch
