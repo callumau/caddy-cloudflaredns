@@ -1,0 +1,21 @@
+version: 2
+updates:
+  # Action pins carry `# vX.Y.Z` on the same line so these stay traceable
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # Don't adopt a release until it has been public for a week
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ['*']
+
+  # golang:*-alpine in the Dockerfile
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7

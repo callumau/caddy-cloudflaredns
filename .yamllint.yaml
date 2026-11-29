@@ -1,0 +1,12 @@
+extends: default
+
+rules:
+  # Pinned actions need `uses: owner/action@<40-char-sha>  # v1.2.3` on one
+  # line for Dependabot to track them.
+  line-length:
+    max: 120
+  document-start: disable
+  comments:
+    min-spaces-from-content: 1
+  truthy:
+    check-keys: false

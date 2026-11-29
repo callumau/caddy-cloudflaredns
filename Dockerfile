@@ -1,6 +1,7 @@
 FROM golang:1.26-alpine AS builder
 
 ARG CADDY_VERSION
+ARG PLUGIN_VERSION
 
 # Install build dependencies
 # git: required for xcaddy to fetch dependencies
@@ -18,7 +19,7 @@ ENV CGO_ENABLED=0
 ENV GOFLAGS="-ldflags=-s"
 RUN xcaddy build v${CADDY_VERSION} \
     --output /go/bin/caddy \
-    --with github.com/caddy-dns/cloudflare
+    --with "github.com/caddy-dns/cloudflare${PLUGIN_VERSION:+@v${PLUGIN_VERSION}}"
 
 # Create a default Caddyfile and setup user
 RUN mkdir -p /etc/caddy && echo "# Default Caddyfile" > /etc/caddy/Caddyfile

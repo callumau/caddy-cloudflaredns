@@ -6,23 +6,24 @@ on:
   workflow_dispatch:  # Allow manual runs
     inputs:
       force:
-        description: Rebuild current version (e.g. after a Dockerfile change)
+        description: Rebuild even if caddy and the plugin are unchanged
         type: boolean
         default: false
 
-# Two concurrent runs would race on the same tags and on .last_release_tag
+# Concurrent runs would race on the same tags and on the version files
 concurrency:
   group: update-caddy
   cancel-in-progress: false
 
 permissions:
-  contents: write
-  packages: write
+  contents: write  # commit the version files
+  packages: write  # push the image and its cosign signature to GHCR
+  id-token: write  # keyless cosign signing via OIDC
 
 jobs:
   check-and-build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       GIT_AUTHOR_NAME: github-actions[bot]
       GIT_AUTHOR_EMAIL: github-actions[bot]@users.noreply.github.com
@@ -30,43 +31,55 @@ jobs:
       GIT_COMMITTER_EMAIL: github-actions[bot]@users.noreply.github.com
     steps:
       - name: Checkout
-        # v7.0.1
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
-      - name: Check for new Caddy release
+      - name: Check for new Caddy or plugin release
         id: caddy
         env:
           FORCE: ${{ inputs.force }}
         run: |
-          # Authenticate: the anonymous per-IP limit (60/h) is shared by runners
-          API=https://api.github.com/repos/caddyserver/caddy/releases/latest
-          RAW_TAG=$(curl -sf -H "Authorization: Bearer ${{ github.token }}" \
-            "$API" | jq -r .tag_name)
+          # Authenticate: the anonymous per-IP API limit is shared by runners
+          RAW=$(curl -sf -H "Authorization: Bearer ${{ github.token }}" \
+            https://api.github.com/repos/caddyserver/caddy/releases/latest |
+            jq -r .tag_name)
+          # The module proxy reports exactly what xcaddy resolves for --with
+          PLUGIN=$(curl -sf \
+            https://proxy.golang.org/github.com/caddy-dns/cloudflare/@latest |
+            jq -r .Version)
 
-          if [ "$RAW_TAG" = "null" ] || [ -z "$RAW_TAG" ]; then
-            echo "::error::Failed to fetch latest Caddy version."
+          if [ -z "$RAW" ] || [ "$RAW" = "null" ] || [ -z "$PLUGIN" ]; then
+            echo "::error::Could not resolve the current caddy/plugin versions."
             exit 1
           fi
 
-          LATEST=$(echo "$RAW_TAG" | sed 's/^v//')
-          CURRENT=$(cat .last_release_tag 2>/dev/null || echo "0.0.0")
+          CADDY=${RAW#v}
+          PLUGIN=${PLUGIN#v}
+          CUR_CADDY=$(cat .last_release_tag 2>/dev/null || echo none)
+          CUR_PLUGIN=$(cat .last_plugin_tag 2>/dev/null || echo none)
 
-          if [ "$LATEST" != "$CURRENT" ] || [ "$FORCE" = "true" ]; then
-            echo "version=$LATEST" >> "$GITHUB_OUTPUT"
-            echo "Building $LATEST (current: $CURRENT)"
+          if [ "$CADDY" != "$CUR_CADDY" ] || [ "$PLUGIN" != "$CUR_PLUGIN" ] ||
+            [ "$FORCE" = "true" ]; then
+            {
+              echo "version=$CADDY"
+              echo "plugin=$PLUGIN"
+            } >> "$GITHUB_OUTPUT"
+            echo "Building $CADDY + cloudflare $PLUGIN"
+            echo "Previous: $CUR_CADDY + cloudflare $CUR_PLUGIN"
           else
-            echo "No new version found (current: $CURRENT)"
+            echo "Up to date: $CADDY + cloudflare $PLUGIN"
           fi
+
+      - name: Set up QEMU
+        if: steps.caddy.outputs.version
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1  # v4.4.0
 
       - name: Set up Docker Buildx
         if: steps.caddy.outputs.version
-        # v4.4.1
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # yamllint disable-line rule:line-length
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
 
       - name: Login to GHCR
         if: steps.caddy.outputs.version
-        # v4.8.0
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -74,13 +87,15 @@ jobs:
 
       - name: Build for testing
         if: steps.caddy.outputs.version
-        # v7.4.0
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
         with:
           context: .
           load: true
+          platforms: linux/amd64  # load only supports one platform
           tags: caddy-test:${{ steps.caddy.outputs.version }}
-          build-args: CADDY_VERSION=${{ steps.caddy.outputs.version }}
+          build-args: |
+            CADDY_VERSION=${{ steps.caddy.outputs.version }}
+            PLUGIN_VERSION=${{ steps.caddy.outputs.plugin }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -105,35 +120,60 @@ jobs:
             exit 1
           fi
 
+          # The build arg must actually have been applied, and the plugin must
+          # be compiled in (the point of this image).
+          docker exec caddy-test /usr/bin/caddy version | grep -q "v$V"
+          docker exec caddy-test /usr/bin/caddy list-modules |
+            grep -qx dns.providers.cloudflare
+
           echo "Test passed!"
           docker rm -f caddy-test
           rm Caddyfile.test
 
       - name: Build and push
+        id: build
         if: steps.caddy.outputs.version
-        # v7.4.0
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
         with:
           context: .
+          platforms: linux/amd64,linux/arm64
           push: true
           sbom: true
           provenance: mode=max
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.caddy.outputs.version }}
           tags: |
             ghcr.io/${{ github.repository }}:latest
             ghcr.io/${{ github.repository }}:${{ steps.caddy.outputs.version }}
-          build-args: CADDY_VERSION=${{ steps.caddy.outputs.version }}
+            ghcr.io/${{ github.repository }}:${{ steps.caddy.outputs.version }}-cf${{ steps.caddy.outputs.plugin }}
+          build-args: |
+            CADDY_VERSION=${{ steps.caddy.outputs.version }}
+            PLUGIN_VERSION=${{ steps.caddy.outputs.plugin }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Install cosign
+        if: steps.caddy.outputs.version
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
+
+      - name: Sign the image
+        if: steps.caddy.outputs.version
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "ghcr.io/${{ github.repository }}@$DIGEST"
 
       - name: Update version record
         if: steps.caddy.outputs.version
         env:
           V: ${{ steps.caddy.outputs.version }}
+          P: ${{ steps.caddy.outputs.plugin }}
         run: |
           echo "$V" > .last_release_tag
-          git add .last_release_tag
+          echo "$P" > .last_plugin_tag
+          git add .last_release_tag .last_plugin_tag
           git diff --cached --quiet && exit 0
-          git commit -m "chore: bump caddy to $V [skip ci]"
+          git commit -m "chore: bump caddy to $V, cloudflare plugin to v$P"
           git push
 
       # GitHub disables scheduled workflows after 60 days with no repository
